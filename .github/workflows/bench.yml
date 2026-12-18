@@ -1,0 +1,112 @@
+# Benchmarks two independent changes to Bazel against their common base.
+# See README.md for the binaries, workloads and method.
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Measured rounds per workload (each starts one fresh server per binary)
+        default: "15"
+
+permissions:
+  contents: read
+
+env:
+  BAZEL_REPO: TrapsterDK/bazel
+  # bazelbuild/bazel master, the parent of both changes
+  SHA_base: 96a7bbcb7e8fa5ec5be4e6a445899554fb7b066b
+  # Reuse one thread pool in FilesystemValueChecker
+  SHA_fvc: a991d00cce2c7a6fe77c69b634c00636695d4164
+  # Remember several conflict-free top-level key sets
+  SHA_conflict: 803758d236984b51b086c9e18abe405d07af118b
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [base, fvc, conflict]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+    steps:
+      - id: sha
+        run: echo "sha=${{ env[format('SHA_{0}', matrix.arm)] }}" >> "$GITHUB_OUTPUT"
+      # Each binary is built once per SHA; later runs reuse it.
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: out
+          key: bazel-bin-v1-${{ runner.os }}-${{ steps.sha.outputs.sha }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BAZEL_REPO }}
+          ref: ${{ steps.sha.outputs.sha }}
+          path: src
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: bazelbuild/setup-bazelisk@v3
+      - if: steps.cache.outputs.cache-hit != 'true'
+        name: Build Bazel
+        working-directory: src
+        run: |
+          bazel build -c opt --color=no --curses=no //src:bazel
+          mkdir -p ../out && cp bazel-bin/src/bazel ../out/
+          ../out/bazel --nohome_rc --output_user_root="$RUNNER_TEMP/v" version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bazel-${{ matrix.arm }}
+          path: out/*
+
+  bench:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: files
+            arm: fvc
+          - mode: actions
+            arm: conflict
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: harness
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bazel-*
+          path: bins
+      - name: Arrange binaries
+        run: |
+          for a in base fvc conflict; do
+            mv "bins/bazel-$a" "bins/$a"; chmod +x bins/$a/bazel
+          done
+          ls -l bins/*
+          nproc
+      - name: Generate workload
+        run: python3 -I harness/bench/gen.py ${{ matrix.mode }} "$PWD/ws"
+      - name: Bench
+        run: harness/bench/bench.sh ${{ matrix.mode }} "$PWD/bins" "$PWD/ws" "$RUNNER_TEMP/res" "${{ inputs.rounds }}" ${{ matrix.arm }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: res-${{ matrix.mode }}
+          path: ${{ runner.temp }}/res
+
+  summarize:
+    needs: bench
+    if: always()
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: res-*
+          path: res
+      - run: python3 -I bench/summarize.py res/*/results.tsv | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: summary
+          path: summary.md
